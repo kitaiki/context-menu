@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TypeScript Context Menu (Multi-level)</title>
+  <style>
+    /* === 최소 스타일 === */
+    html,body{height:100%}
+    body{margin:0;font:14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Pretendard, "Noto Sans KR", sans-serif}
+    .playground{height:100%;display:flex;align-items:center;justify-content:center;background:#f5f7fb}
+    .area{min-width:340px;min-height:180px;border:2px dashed #d0d6e3;border-radius:10px;background:#fff;color:#445;display:flex;align-items:center;justify-content:center}
+    .hint{position:fixed;left:12px;bottom:12px;color:#667}
+
+    /* === 컨텍스트 메뉴 === */
+    .ctx{position:fixed;display:none;min-width:200px;background:#fff;border:1px solid #d9dfea;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12);padding:4px;z-index:9999}
+    .ctx[data-open="true"]{display:block}
+    .ctx .item{display:flex;align-items:center;gap:8px;width:100%}
+    .ctx .item{padding:8px 10px;border-radius:6px;background:none;border:0;text-align:left;cursor:pointer}
+    .ctx .item[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
+    .ctx .item:not([aria-disabled="true"]):hover{background:#f0f3fa}
+    .ctx .sep{height:1px;background:#e7ecf5;margin:4px}
+    .ctx .right{margin-left:auto;opacity:.6}
+
+    /* === 서브메뉴 패널 === */
+    .submenu{position:absolute;top:0;left:100%;margin-left:6px;display:none;min-width:180px;background:#fff;border:1px solid #d9dfea;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12);padding:4px}
+    .item[aria-expanded="true"] + .submenu{display:block}
+  </style>
+</head>
+<body>
+  <div class="playground">
+    <div id="target" class="area" tabindex="0">여기서 우클릭 (또는 Shift+F10)</div>
+    <div class="hint">ESC로 닫기, 마우스 hover로 서브메뉴 열기</div>
+  </div>
+
+  <!-- 컨테이너 한 개만 두고 TypeScript로 구조 구성 -->
+  <div id="ctx" class="ctx" role="menu" aria-label="Context menu"></div>
+
+  <script type="text/typescript">
+  // TypeScript 타입 정의
+  interface ElementAttributes {
+    [key: string]: any;
+    class?: string;
+    role?: string;
+    text?: string;
+    'aria-disabled'?: string;
+    'aria-expanded'?: string;
+    'aria-label'?: string;
+    tabindex?: string;
+    'data-has-sub'?: string;
+    onpointerdown?: (e: Event) => void;
+    onclick?: () => void;
+  }
+
+  interface ContextData {
+    name?: string;
+    [key: string]: any;
+  }
+
+  interface MenuItemAction {
+    (context: ContextData): void;
+  }
+
+  interface MenuItem {
+    id: string;
+    label: string;
+    icon?: string;
+    action?: MenuItemAction;
+    disabled?: boolean | ((context: ContextData) => boolean);
+    children?: MenuItemDef[];
+  }
+
+  type MenuItemDef = MenuItem | 'sep';
+
+  // 아주 단순한 엘리먼트 유틸
+  const el = (
+    tagName: string,
+    attributes: ElementAttributes = {},
+    ...children: (Node | string)[]
+  ): HTMLElement => {
+    const element = document.createElement(tagName);
+
+    for (const [key, value] of Object.entries(attributes)) {
+      if (key.startsWith('on')) {
+        (element as any)[key] = value;
+      } else if (key === 'text') {
+        element.textContent = value;
+      } else {
+        element.setAttribute(key, value);
+      }
+    }
+
+    for (const child of children) {
+      if (child != null) {
+        element.appendChild(
+          typeof child === 'string'
+            ? document.createTextNode(child)
+            : child
+        );
+      }
+    }
+
+    return element;
+  };
+
+  class SimpleContextMenu {
+    private static registry = new Set<SimpleContextMenu>();
+
+    private root: HTMLElement;
+    private items: MenuItemDef[] = [];
+    private ctx: ContextData = {};
+    private boundOutside: (e: Event) => void;
+
+    static closeAllExcept(instance: SimpleContextMenu): void {
+      for (const menu of SimpleContextMenu.registry) {
+        if (menu !== instance) {
+          menu.close();
+        }
+      }
+    }
+
+    constructor(root: HTMLElement) {
+      this.root = root;
+      this.boundOutside = (e: Event) => {
+        if (!this.root.contains(e.target as Node)) {
+          this.close();
+        }
+      };
+      SimpleContextMenu.registry.add(this);
+    }
+
+    setItems(items: MenuItemDef[]): this {
+      this.items = items;
+      return this;
+    }
+
+    open(x: number, y: number, ctx: ContextData = {}): void {
+      SimpleContextMenu.closeAllExcept(this);
+      this.ctx = ctx;
+      this.render();
+      this.place(x, y);
+      this.root.dataset.open = 'true';
+
+      document.addEventListener('pointerdown', this.boundOutside, { capture: true });
+      document.addEventListener('keydown', this);
+    }
+
+    close(): void {
+      this.root.dataset.open = 'false';
+      this.root.innerHTML = '';
+
+      document.removeEventListener('pointerdown', this.boundOutside, { capture: true });
+      document.removeEventListener('keydown', this);
+    }
+
+    private place(x: number, y: number): void {
+      const rect = this.root.getBoundingClientRect();
+      const vw = innerWidth;
+      const vh = innerHeight;
+      let leftX = x;
+      let topY = y;
+
+      if (leftX + rect.width > vw - 8) {
+        leftX = Math.max(8, vw - rect.width - 8);
+      }
+
+      if (topY + rect.height > vh - 8) {
+        topY = Math.max(8, vh - rect.height - 8);
+      }
+
+      this.root.style.left = leftX + 'px';
+      this.root.style.top = topY + 'px';
+    }
+
+    handleEvent(e: KeyboardEvent): void {
+      if (e.type === 'keydown') {
+        const focusableItems = [
+          ...this.root.querySelectorAll('.item:not([aria-disabled="true"])')
+        ] as HTMLElement[];
+        const currentIndex = focusableItems.indexOf(document.activeElement as HTMLElement);
+
+        switch (e.key) {
+          case 'Escape':
+            this.close();
+            e.preventDefault();
+            break;
+
+          case 'ArrowDown':
+            (focusableItems[currentIndex + 1] || focusableItems[0])?.focus();
+            e.preventDefault();
+            break;
+
+          case 'ArrowUp':
+            (focusableItems[currentIndex - 1] || focusableItems.at(-1))?.focus();
+            e.preventDefault();
+            break;
+
+          case 'ArrowRight':
+            const current = document.activeElement as HTMLElement;
+            if (current?.dataset.hasSub === '1') {
+              current.setAttribute('aria-expanded', 'true');
+              const submenu = current.nextElementSibling as HTMLElement;
+              submenu?.querySelector('.item:not([aria-disabled="true"])')?.focus();
+              e.preventDefault();
+            }
+            break;
+
+          case 'ArrowLeft':
+            const submenu = (document.activeElement as HTMLElement)?.closest('.submenu');
+            const trigger = submenu?.previousElementSibling as HTMLElement;
+            if (trigger) {
+              trigger.focus();
+              trigger.setAttribute('aria-expanded', 'false');
+              e.preventDefault();
+            }
+            break;
+
+          case 'Enter':
+          case ' ':
+            (document.activeElement as HTMLElement)?.click();
+            e.preventDefault();
+            break;
+        }
+      }
+    }
+
+    private collapseAll(from: HTMLElement = this.root): void {
+      from.querySelectorAll('.item[aria-expanded="true"]')
+        .forEach(button => button.setAttribute('aria-expanded', 'false'));
+    }
+
+    private render(): void {
+      this.root.innerHTML = '';
+      const wrap = el('div');
+      this._renderItems(this.items, wrap);
+      this.root.appendChild(wrap);
+
+      // 첫 포커스
+      const first = this.root.querySelector('.item:not([aria-disabled="true"])') as HTMLElement;
+      first?.focus();
+    }
+
+    private _renderItems(items: MenuItemDef[], container: HTMLElement): void {
+      items.forEach(item => {
+        if (item === 'sep') {
+          container.appendChild(el('div', { class: 'sep' }));
+          return;
+        }
+
+        const menuItem = item as MenuItem;
+        const disabled = typeof menuItem.disabled === 'function'
+          ? !!menuItem.disabled(this.ctx)
+          : !!menuItem.disabled;
+        const hasSub = Array.isArray(menuItem.children) && menuItem.children.length > 0;
+
+        const attributes: ElementAttributes = {
+          class: 'item',
+          role: 'menuitem',
+          'aria-disabled': String(disabled),
+          tabindex: disabled ? '-1' : '0'
+        };
+
+        if (hasSub) {
+          attributes['data-has-sub'] = '1';
+          attributes['aria-expanded'] = 'false';
+        }
+
+        attributes.onpointerdown = (e: Event) => e.preventDefault();
+        attributes.onclick = () => {
+          if (disabled) return;
+
+          if (hasSub) {
+            const btn = document.activeElement as HTMLElement;
+            btn.parentElement!.querySelectorAll('.item[aria-expanded="true"]')
+              .forEach(b => {
+                if (b !== btn) {
+                  b.setAttribute('aria-expanded', 'false');
+                }
+              });
+
+            const isExpanded = btn.getAttribute('aria-expanded') === 'true';
+            btn.setAttribute('aria-expanded', String(!isExpanded));
+            return;
+          }
+
+          this.collapseAll();
+          menuItem.action?.(this.ctx);
+          this.close();
+        };
+
+        const children: (Node | string)[] = [];
+
+        if (menuItem.icon) {
+          children.push(el('span', { text: menuItem.icon }));
+        }
+
+        children.push(el('span', { text: menuItem.label || '' }));
+
+        if (hasSub) {
+          children.push(el('span', { class: 'right', text: '▶' }));
+        }
+
+        const btn = el('button', attributes, ...children);
+        container.appendChild(btn);
+
+        if (hasSub) {
+          const sub = el('div', { class: 'submenu', role: 'menu' });
+          this._renderItems(menuItem.children!, sub);
+          container.appendChild(sub);
+        }
+      });
+    }
+  }
+
+  // 메뉴 인스턴스 생성 및 항목 구성(다중 서브메뉴 예시)
+  const menu = new SimpleContextMenu(document.getElementById('ctx')!).setItems([
+    {
+      id: 'open',
+      label: '열기',
+      action: (c: ContextData) => console.log('열기', c)
+    },
+    {
+      id: 'new',
+      label: '새로 만들기',
+      children: [
+        {
+          id: 'new-file',
+          label: '파일',
+          action: (c: ContextData) => console.log('파일 생성', c)
+        },
+        {
+          id: 'new-folder',
+          label: '폴더',
+          action: (c: ContextData) => console.log('폴더 생성', c)
+        },
+        'sep',
+        {
+          id: 'template',
+          label: '템플릿',
+          children: [
+            {
+              id: 'tpl-doc',
+              label: '문서',
+              action: (c: ContextData) => console.log('템플릿:문서', c)
+            },
+            {
+              id: 'tpl-sheet',
+              label: '스프레드시트',
+              action: (c: ContextData) => console.log('템플릿:시트', c)
+            },
+          ]
+        }
+      ]
+    },
+    'sep',
+    {
+      id: 'view',
+      label: '보기',
+      children: [
+        {
+          id: 'sort',
+          label: '정렬',
+          children: [
+            {
+              id: 'by-name',
+              label: '이름순',
+              action: (c: ContextData) => console.log('정렬:이름', c)
+            },
+            {
+              id: 'by-date',
+              label: '날짜순',
+              action: (c: ContextData) => console.log('정렬:날짜', c)
+            },
+            {
+              id: 'by-size',
+              label: '크기순',
+              action: (c: ContextData) => console.log('정렬:크기', c)
+            },
+          ]
+        },
+        {
+          id: 'layout',
+          label: '레이아웃',
+          children: [
+            {
+              id: 'grid',
+              label: '그리드',
+              action: (c: ContextData) => console.log('레이아웃:그리드', c)
+            },
+            {
+              id: 'list',
+              label: '리스트',
+              action: (c: ContextData) => console.log('레이아웃:리스트', c)
+            },
+          ]
+        }
+      ]
+    },
+    'sep',
+    {
+      id: 'share',
+      label: '공유',
+      children: [
+        {
+          id: 'link',
+          label: '링크 복사',
+          action: (c: ContextData) => console.log('링크 복사', c)
+        },
+        {
+          id: 'perm',
+          label: '권한 설정',
+          children: [
+            {
+              id: 'viewer',
+              label: '보기 전용',
+              action: (c: ContextData) => console.log('권한:보기', c)
+            },
+            {
+              id: 'editor',
+              label: '편집 가능',
+              action: (c: ContextData) => console.log('권한:편집', c)
+            },
+          ]
+        }
+      ]
+    },
+    'sep',
+    {
+      id: 'delete',
+      label: '삭제',
+      action: (c: ContextData) => console.log('삭제', c)
+    }
+  ]);
+
+  // 타깃 요소 우클릭/키보드 오픈
+  const target = document.getElementById('target')!;
+
+  target.addEventListener('contextmenu', (e: MouseEvent) => {
+    e.preventDefault();
+    menu.open(e.clientX, e.clientY, { name: 'demo' });
+  });
+
+  target.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.shiftKey && e.key === 'F10') {
+      const rect = target.getBoundingClientRect();
+      menu.open(rect.left + 12, rect.top + 12, { name: 'demo' });
+    }
+  });
+
+  // 스크롤/리사이즈 시 닫기 (간단 처리)
+  addEventListener('scroll', () => menu.close(), true);
+  addEventListener('resize', () => menu.close());
+  </script>
+</body>
+</html>
